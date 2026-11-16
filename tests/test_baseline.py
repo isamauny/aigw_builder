@@ -22,9 +22,9 @@ def test_default_baseline_is_base_controller(tmp_path: Path) -> None:
 def test_last_is_previous_build_and_never_pulled(tmp_path: Path, monkeypatch) -> None:
     cfg = _cfg(tmp_path)
     assert cfg.last_build_image == "local/demo-gateway-controller:1.2.0.12"
-    monkeypatch.setattr(builder.dk, "image_exists", lambda image: True)
+    monkeypatch.setattr(builder.eng, "image_exists", lambda image: True)
     assert resolve_baseline(cfg, "last") == ("local/demo-gateway-controller:1.2.0.12", False)
-    monkeypatch.setattr(builder.dk, "image_exists", lambda image: False)
+    monkeypatch.setattr(builder.eng, "image_exists", lambda image: False)
     with pytest.raises(BuildError, match="no previous build"):
         resolve_baseline(cfg, "last")
 

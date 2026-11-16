@@ -10,17 +10,18 @@ The runtime image compiles policies into the policy-engine binary, so it cannot 
 from __future__ import annotations
 
 import tempfile
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
 
-from . import docker_utils as dk
+from . import engine as eng
 
 MANIFEST_PATH = "/app/build-manifest.yaml"
 POLICY_DIRS = ("/app/policies", "/app/default-policies")
+# Set by the gateway builder's Dockerfiles on the images it builds; stock images do not have it.
+BASE_IMAGE_LABEL = "build.base-image"
 
 
 class InspectError(Exception):
@@ -43,6 +44,7 @@ class ImageInventory:
     image: str
     source: str  # path inside the image the list was read from
     policies: List[InstalledPolicy] = field(default_factory=list)
+    base_image: Optional[str] = None  # image it was built on (build.base-image label); None for a stock image
 
     def by_name(self) -> Dict[str, InstalledPolicy]:
         return {p.name: p for p in self.policies}
@@ -86,45 +88,37 @@ def parse_definition_dir(directory: Path) -> List[InstalledPolicy]:
     return sorted(found.values(), key=lambda p: p.name)
 
 
-def _docker_cp(container: str, src: str, dest: Path) -> bool:
-    return dk.run(["docker", "cp", f"{container}:{src}", str(dest)], check=False).returncode == 0
-
-
-def _looks_like_runtime(image: str) -> bool:
-    title = dk.image_labels(image).get("org.opencontainers.image.title", "")
+def _looks_like_runtime(image: str, labels: Dict[str, str]) -> bool:
+    title = labels.get("org.opencontainers.image.title", "")
     return "runtime" in title.lower() or "gateway-runtime" in image
 
 
 def inspect_image(image: str, pull: bool = True, platform: Optional[str] = None) -> ImageInventory:
-    dk.check_docker()
-    dk.ensure_image(image, pull_if_missing=pull, platform=platform)
+    eng.check()
+    eng.ensure_image(image, pull_if_missing=pull, platform=platform)
 
-    if _looks_like_runtime(image):
+    labels = eng.image_labels(image)
+    base_image = labels.get(BASE_IMAGE_LABEL) or None
+    if _looks_like_runtime(image, labels):
         hint = image.replace("gateway-runtime", "gateway-controller")
         raise InspectError(
             f"{image} looks like a gateway runtime image; its policies are compiled into the policy-engine "
             f"binary and cannot be listed. Inspect the matching controller image instead (e.g. {hint})."
         )
 
-    # `docker create` never starts the container, so this works for distroless images too.
-    name = f"aigw-inspect-{uuid.uuid4().hex[:10]}"
-    dk.run(["docker", "create", "--name", name, "--entrypoint", "/aigw-noop", image])
-    try:
-        with tempfile.TemporaryDirectory(prefix="aigw-inspect-") as tmp:
-            tmp_path = Path(tmp)
-            manifest = tmp_path / "build-manifest.yaml"
-            if _docker_cp(name, MANIFEST_PATH, manifest) and manifest.is_file():
-                policies = parse_manifest(manifest.read_text())
+    with eng.open_image(image) as copy, tempfile.TemporaryDirectory(prefix="aigw-inspect-") as tmp:
+        tmp_path = Path(tmp)
+        manifest = tmp_path / "build-manifest.yaml"
+        if copy(MANIFEST_PATH, manifest) and manifest.is_file():
+            policies = parse_manifest(manifest.read_text())
+            if policies:
+                return ImageInventory(image=image, source=MANIFEST_PATH, policies=policies, base_image=base_image)
+        for src in POLICY_DIRS:
+            dest = tmp_path / Path(src).name
+            if copy(src, dest) and dest.is_dir():
+                policies = parse_definition_dir(dest)
                 if policies:
-                    return ImageInventory(image=image, source=MANIFEST_PATH, policies=policies)
-            for src in POLICY_DIRS:
-                dest = tmp_path / Path(src).name
-                if _docker_cp(name, src, dest) and dest.is_dir():
-                    policies = parse_definition_dir(dest)
-                    if policies:
-                        return ImageInventory(image=image, source=src, policies=policies)
-    finally:
-        dk.run(["docker", "rm", "-f", name], check=False)
+                    return ImageInventory(image=image, source=src, policies=policies, base_image=base_image)
 
     raise InspectError(
         f"No policy information found in {image} (looked for {MANIFEST_PATH} and {', '.join(POLICY_DIRS)}). "

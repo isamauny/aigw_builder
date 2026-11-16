@@ -69,7 +69,7 @@ class OutputConfig:
     output_dir: Optional[Path] = None
     tag: Optional[str] = None  # tag of the built images; None -> gateway.version
     build_files_dir: Optional[Path] = None  # where build.yaml + build-manifest.yaml are kept
-    buildx_builder: Optional[str] = None  # None/auto: pick a builder that loads images into the local store
+    buildx_builder: Optional[str] = None  # docker only. None/auto: pick a builder that loads into the local store
 
 
 @dataclass
@@ -99,11 +99,11 @@ class Config:
 
     @property
     def build_files_dir(self) -> Path:
-        """Where the generated build.yaml and ap's build-manifest.yaml are kept for review."""
+        """Where the generated build.yaml and the builder's build-manifest.yaml are kept for review."""
         return self.output.build_files_dir or self.base_dir / "aigw-build" / self.gateway_name
 
     def output_images(self) -> List[str]:
-        """Images produced by `ap`: controller first, then runtime."""
+        """Images produced by the build: controller first, then runtime."""
         repo, name, tag = self.output.repository, self.gateway_name, self.output_tag
         return [f"{repo}/{name}-gateway-controller:{tag}", f"{repo}/{name}-gateway-runtime:{tag}"]
 
@@ -356,13 +356,13 @@ def parse_config(raw: Any, source: Path) -> Config:
     )
 
 
-# <repository>/<name>-gateway-controller:<tag>, as produced by `ap gateway image build`
+# <repository>/<name>-gateway-controller:<tag>, as produced by a gateway build (aigw-builder or `ap`)
 BUILT_IMAGE_RE = re.compile(r"^(?P<repo>.+)/(?P<name>[^/:@]+)-gateway-controller:(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]*)$")
 BASE_IMAGE_RE = re.compile(r"^(?P<prefix>.+)/gateway-(?P<component>[a-z]+):(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]*)$")
 
 
 def config_from_image(image: str, base_images: Dict[str, str], base_dir: Path) -> Config:
-    """Config that rebuilds an earlier `ap` build as is: same name, repository and base images, no extra policies.
+    """Config that rebuilds an earlier gateway build as is: same name, repository and base images, no extra policies.
 
     `base_images` maps each component to the full base image reference the earlier build used. The carried-over
     policies are read from `image` itself (see builder.plan_build's from_image).
@@ -370,7 +370,7 @@ def config_from_image(image: str, base_images: Dict[str, str], base_dir: Path) -
     source = base_dir / "aigw.yaml"  # nominal; nothing is read from it
     m = BUILT_IMAGE_RE.match(image)
     if not m:
-        raise ConfigError(source, [f"{image}: not a controller image built by ap "
+        raise ConfigError(source, [f"{image}: not a gateway build's controller image "
                                    "(<repository>/<name>-gateway-controller:<tag>); pass -f <config>"])
     base = BASE_IMAGE_RE.match(base_images.get("controller", ""))
     if not base:

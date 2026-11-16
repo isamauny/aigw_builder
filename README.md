@@ -1,14 +1,13 @@
 # aigw-builder
 
-A CLI that builds WSO2 API Platform (AI) Gateway images with policies selected from the [WSO2 Policy Hub](https://wso2.com/api-platform/policy-hub), driven by a single YAML file. It resolves each policy to an exact release, generates the `build.yaml` used by the official gateway build tool, and runs [`ap gateway image build`](https://wso2.com/api-platform/docs/api-gateway/1.1.0/policies/custom-policies/building-gateway-with-custom-policies/).
+A CLI that builds WSO2 API Platform (AI) Gateway images with policies selected from the [WSO2 Policy Hub](https://wso2.com/api-platform/policy-hub), driven by a single YAML file. It resolves each policy to an exact release, generates the `build.yaml` used by the official gateway builder, runs the gateway builder and builds the two images with docker, podman or buildah. It does the same as [`ap gateway image build`](https://wso2.com/api-platform/docs/api-gateway/1.1.0/policies/custom-policies/building-gateway-with-custom-policies/), without needing the `ap` CLI or Docker.
 
 ## Requirements
 
 - Python 3.11+
-- Docker (running)
-- The `ap` CLI on your `PATH` ([releases](https://github.com/wso2/api-platform/releases?q=CLI&expanded=true))
+- A container engine: Docker (the default, running), podman, or buildah. See [Choosing a container engine](#choosing-a-container-engine).
 - `git` (used to look up policy release tags)
-- For WSO2 subscription images (LTS or STS): an existing `docker login registry.wso2.com`. The tool never handles registry credentials.
+- For WSO2 subscription images (LTS or STS): an existing `docker login registry.wso2.com` (or `podman login` / `buildah login`). The tool never handles registry credentials.
 
 ## Install
 
@@ -59,24 +58,52 @@ aigw-builder inspect -f aigw.yaml           # base image of the config, diffed a
 
 Policies are read from the **controller** image: from `/app/build-manifest.yaml` when present, otherwise from the policy definitions in `/app/policies` or `/app/default-policies`. The runtime image compiles its policies into a binary and cannot be listed.
 
+The output also shows the base image the controller image was built on, read from the `build.base-image` label that a gateway build (by aigw-builder or `ap`) puts on its images. A stock image has no such label and shows `none`. With `--json`, it is under the `base_image` key (`null` for a stock image).
+
 ## Building an image
 
 ```bash
 aigw-builder init                           # writes ./aigw.yaml with every option documented
 aigw-builder init --template team.yaml      # or start from your own template
 aigw-builder validate -f aigw.yaml          # resolve every policy, show the plan
-aigw-builder build -f aigw.yaml --dry-run   # write + print build.yaml and the ap command, no build
+aigw-builder build -f aigw.yaml --dry-run   # write + print build.yaml and the build commands, no build
 aigw-builder build -f aigw.yaml             # build
 ```
 
 The resulting images are `<output.repository>/<gateway.name>-gateway-controller:<output.tag>` and `<output.repository>/<gateway.name>-gateway-runtime:<output.tag>`; `output.tag` defaults to `gateway.version`. By default `output.repository` is `localhost`, so the images stay in your local image store and nothing is pushed. `local` (which Docker expands to `docker.io/local`) is treated the same way. To publish, set `output.repository` to a registry and run `build --push` (or set `push: true`).
 
+A build has two steps:
+
+1. The gateway-builder image runs in a container on a fresh workspace directory (under `~/.cache/aigw-builder/workspaces/`, which Docker Desktop, Rancher Desktop and podman machine share with their VM on macOS). The workspace holds `build.yaml` and a copy of each local policy. The builder downloads the policies, compiles the policy engine with all of them, and writes two build contexts, `output/gateway-runtime/` and `output/gateway-controller/`.
+2. The runtime and controller images are built from those contexts, then pushed if asked.
+
+The workspace is deleted afterwards; set `output.output_dir` to keep a copy of the builder's output, for example to build the images with another tool. `build --dry-run` prints every command of both steps.
+
+### Choosing a container engine
+
+Every command that pulls, inspects or builds images (`inspect`, `outdated`, `validate`, `build`, `upgrade`) takes `--engine docker|podman|buildah`. The default is `docker`. Set `AIGW_BUILDER_ENGINE` to change the default for a shell or a CI job; `--engine` wins over it. The value can also be the path to the binary, such as `--engine /opt/podman/bin/podman`; its file name tells aigw-builder which engine it is.
+
+```bash
+aigw-builder build -f aigw.yaml --engine podman
+AIGW_BUILDER_ENGINE=buildah aigw-builder build -f aigw.yaml
+```
+
+| Engine | Gateway builder step | Image builds | Notes |
+|---|---|---|---|
+| `docker` | `docker run --rm -v <workspace>:/workspace <builder> ...` | `docker build`, `docker push` | Needs a running daemon. See `output.buildx_builder`. |
+| `podman` | `podman run --rm -v <workspace>:/workspace <builder> ...` | `podman build`, `podman push` | On macOS or Windows, `podman machine` must be running. |
+| `buildah` | `buildah from`, then `buildah run` with the builder's entrypoint, then `buildah rm` | `buildah build`, `buildah push` | No daemon. Rootless image inspection runs in `buildah unshare`. |
+
+- **SELinux:** on SELinux hosts (RHEL, Fedora), the workspace volume gets `:Z`.
+- **Go settings:** `GOPROXY`, `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOSUMDB`, `GOINSECURE` and `GOFLAGS` are passed on to the builder when they are set, for a Go proxy or policies in private Git repositories.
+- **Image stores:** podman and buildah share the same local image store, so images built with one are visible to the other. Docker has its own store.
+
 ### Build files for review
 
 Every build keeps two files in `aigw-build/<gateway.name>/` next to the config (or in `output.build_files_dir`):
 
-- `build.yaml`: generated by aigw-builder. It lists the base images and every policy pinned to an exact release, and is what `ap` builds from.
-- `build-manifest.yaml`: written by `ap` after a successful build. It records the exact policies baked into the image; the same file is in the controller image at `/app/build-manifest.yaml`.
+- `build.yaml`: generated by aigw-builder. It lists the base images and every policy pinned to an exact release, and is what the gateway builder builds from (with local policies pointing at their copy in the workspace).
+- `build-manifest.yaml`: written by the gateway builder during a successful build. It records the exact policies baked into the image; the same file is in the controller image at `/app/build-manifest.yaml`.
 
 Both are overwritten by the next build. `build --dry-run` writes `build.yaml` only, so you can review it before building. Commit the folder alongside your config if you want changes reviewed in pull requests.
 
@@ -127,12 +154,12 @@ For each policy, `outdated` shows the newest release at three levels:
 
 ### Upgrading the base images
 
-`upgrade --base <tag>` also moves the three base images (`gateway-builder`, `gateway-controller`, `gateway-runtime`) to another gateway release, as if `gateway.version` were `<tag>`. Per-component tags under `images` are replaced by `<tag>`, and full image references under `images` keep their repository but get `<tag>`. The plan shows each old and new base image. Before planning, aigw-builder checks that every new image exists in the registry, so a mistyped tag or a missing `docker login` is reported straight away.
+`upgrade --base <tag>` also moves the three base images (`gateway-builder`, `gateway-controller`, `gateway-runtime`) to another gateway release, as if `gateway.version` were `<tag>`. Per-component tags under `images` are replaced by `<tag>`, and full image references under `images` keep their repository but get `<tag>`. The plan shows each old and new base image. Before planning, aigw-builder checks that every new image exists in the registry, so a mistyped tag or a missing registry login is reported straight away.
 
 The new base images come from the first of these that applies:
 
 1. `--source public|lts|sts`: that image source's registry (`registries.<source>.prefix` if you set one).
-2. With `--from <image>` or `--from last`: the registry that image was built on. aigw-builder reads it from the `build.base-image` label that `ap` puts on the images it builds, or from the reference itself for a stock image such as `ghcr.io/wso2/api-platform/gateway-controller:1.2.1`. If that registry is not the config's, a warning says so. A registry that is neither a configured nor a default one, such as a mirror, is used as is.
+2. With `--from <image>` or `--from last`: the registry that image was built on. aigw-builder reads it from the `build.base-image` label that the gateway build puts on the images it builds, or from the reference itself for a stock image such as `ghcr.io/wso2/api-platform/gateway-controller:1.2.1`. If that registry is not the config's, a warning says so. A registry that is neither a configured nor a default one, such as a mirror, is used as is.
 3. Otherwise, the config's `image_source`. Without a config, that is the registry of the `--from` image anyway.
 
 When the registry changes, every `images` override is dropped, because it points at the old registry. `--source` needs `--base`, because public, LTS and STS images use different tags.
@@ -146,7 +173,7 @@ This also works without a config: `upgrade --from <image> --tag <new tag> --base
 
 By default the carried-over policies are read from the configured base controller image. `--from` (on `outdated -f`, `upgrade` and `build`) reads them from another controller image instead, typically one you built earlier, so you upgrade what you actually run. `--from last` means the previous build of this config on this machine (`<output.repository>/<gateway.name>-gateway-controller:<output.tag>`). It must exist locally and is never pulled; any other image is used locally if present, otherwise pulled. The new build still uses the configured base images; only the policy set comes from the `--from` image, with your `policies` and `exclude_base_policies` applied on top. Policies you pin under `policies` are never changed. To make this permanent, set `upgrade_base_policies` in the config (default `none`, which keeps builds reproducible).
 
-Without `--file`, `upgrade --from <image> --tag <new tag>` (and `build`, which then rebuilds without upgrading) needs no config at all. The image must be a controller image built by `ap` (`<repository>/<name>-gateway-controller:<tag>`). The name and repository come from the image reference, and the base images from the `build.base-image` and `build.builder-version` labels that `ap` puts on the controller and runtime images. Every policy in the image is carried over and moved to the `--to` level. `--tag` is required and must differ from the image's own tag, so the earlier build is never overwritten. `build.yaml` is written to `aigw-build/<name>/` under the current directory. Policies that were built from a local path cannot be rebuilt this way; use a config with a `path:` for them.
+Without `--file`, `upgrade --from <image> --tag <new tag>` (and `build`, which then rebuilds without upgrading) needs no config at all. The image must be the controller image of a gateway build, by aigw-builder or `ap` (`<repository>/<name>-gateway-controller:<tag>`). The name and repository come from the image reference, and the base images from the `build.base-image` and `build.builder-version` labels that the gateway build puts on the controller and runtime images. Every policy in the image is carried over and moved to the `--to` level. `--tag` is required and must differ from the image's own tag, so the earlier build is never overwritten. `build.yaml` is written to `aigw-build/<name>/` under the current directory. Policies that were built from a local path cannot be rebuilt this way; use a config with a `path:` for them.
 
 ## Configuration reference
 
@@ -205,11 +232,11 @@ aigw-builder init
 | `output.repository` | `localhost` (local only) | registry/namespace; `localhost` and `local` are local only, never pushed |
 | `output.tag` | `gateway.version` | tag of the built images |
 | `output.push` | `false` | `true` needs a registry repository (or pass `--push`) |
-| `output.platform` | Docker host platform | host platform only, with push (see Troubleshooting) |
+| `output.platform` | engine host platform | `linux/amd64` or `linux/arm64`; one platform per build |
 | `output.no_cache` | `false` | `true`, `false` |
-| `output.output_dir` | none | directory |
+| `output.output_dir` | none | directory to copy the builder's output (image build contexts) to |
 | `output.build_files_dir` | `aigw-build/<gateway.name>/` | directory for `build.yaml` and `build-manifest.yaml` |
-| `output.buildx_builder` | `auto` | `auto` or a buildx builder name |
+| `output.buildx_builder` | `auto` | `auto` or a buildx builder name (docker only) |
 | `policies[].name` | required | Policy Hub name |
 | `policies[].version` | Policy Hub latest | `"1.2"`, `v1.3.1`, `v1` |
 | `policies[].path` | none | local policy directory |
@@ -223,10 +250,10 @@ The Policy Hub publishes `major.minor` versions (e.g. `1.2`). Policy releases ar
 
 ## Troubleshooting
 
-**The build succeeds but the images are not in `docker images`.** `ap` builds with `docker buildx` and does not pass `--load`. With a `docker-container` buildx builder (the only kind available on Podman), the results then stay in the build cache. With `output.buildx_builder: auto` (the default), aigw-builder detects this and runs `ap` with `BUILDX_BUILDER=aigw-builder`, a builder it creates once with `--driver-opt default-load=true`. Your selected builder is not changed. To use your own builder instead, set `output.buildx_builder: <name>`.
+**The build succeeds but the images are not in `docker images`.** `docker build` is `docker buildx build`, which does not load the result into the local image store with a `docker-container` buildx builder (the only kind when the docker CLI talks to a Podman socket); the results then stay in the build cache. With `output.buildx_builder: auto` (the default), aigw-builder detects this and runs `docker build` with `BUILDX_BUILDER=aigw-builder`, a builder it creates once with `--driver-opt default-load=true`. Your selected builder is not changed. To use your own builder instead, set `output.buildx_builder: <name>`. With `--engine podman` or `buildah` this does not apply: images always land in the local store.
 
 **"Image not found ... project X not found" on registry.wso2.com.** The registry answers like this when the image path is wrong, even if you are logged in. The defaults are `registry.wso2.com/wso2-api-platform` (LTS) and `registry.wso2.com/wso2-api-platform/sts` (STS); if you set `registries.lts.prefix` or `registries.sts.prefix`, check it. A tag published on STS is usually not on LTS and vice versa (e.g. `2026.10.0` is STS only), so check `image_source` too.
 
 **A base image policy shows "not tagged upstream; using nearest release".** Stock images record the version that a floating `@vN` reference resolved to when the image was built. Some of those releases were later removed from wso2/gateway-controllers, so aigw-builder uses the nearest release in the same major.minor and shows it in the plan. To choose a different version, pin the policy under `policies`.
 
-**`output.platform` is rejected.** `ap gateway image build --platform` always pushes (`buildx --push`), and its gateway-builder step compiles the policy-engine binary for the Docker host's CPU only. A cross-platform target (for example `linux/amd64` on an Apple Silicon Mac), or several platforms at once, would produce runtime images with a binary for the wrong CPU. aigw-builder therefore only accepts the host's own platform, together with `push`.
+**Building for another architecture.** Set `output.platform` to `linux/amd64` or `linux/arm64`. The gateway builder still runs on the host's own architecture and cross-compiles the policy engine for the target (aigw-builder passes `TARGETARCH`), and both images are built with `--platform`. The runtime image's Dockerfile runs `apt-get` and `pip install`, so a build for another architecture than the host's needs emulation (QEMU / binfmt) in the container engine. Docker Desktop, Rancher Desktop and podman machine usually provide it; on a Linux host, install `qemu-user-static` (or register binfmt handlers). Several platforms at once (a multi-platform image) are not supported: build once per platform.

@@ -6,3 +6,5 @@ aigw-build/
 dist/
 audit-report.md
 .python-version
+docs/Building API Platform Gateway Images with Podman or Buildah.md
+.DS_Store

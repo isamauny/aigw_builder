@@ -26,7 +26,10 @@ base_policies: keep                       # carry over the policies in the STS b
 upgrade_base_policies: minor              # and pick up their latest patch releases at build time
 
 output:
-  repository: repo.apis.coach:445/agent-manager                   # local images only (localhost or local); set a registry to push
+  #repository: repo.apis.coach:445/agent-manager                   # local images only (localhost or local); set a registry to push
+  repository: localhost
+  output_dir: ./dist     # -> dist/gateway-runtime/Dockerfile, dist/gateway-controller/Dockerfile
+
 
 policies:
   - name: typesafe-jev-content-safety

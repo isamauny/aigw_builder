@@ -150,8 +150,8 @@ def test_cli_base_follows_from_image_registry(tmp_path: Path, monkeypatch) -> No
     (tmp_path / "aigw.yaml").write_text("gateway: {version: '1.2.1', name: demo}\n")
     cfg = cli._build_config(tmp_path / "aigw.yaml", None, None)
     monkeypatch.setattr(cli, "base_prefix_of", lambda image, **kw: LTS)
-    monkeypatch.setattr(cli.dk, "check_docker", lambda: None)
-    monkeypatch.setattr(cli.dk, "image_available", lambda image: True)
+    monkeypatch.setattr(cli.eng, "check", lambda: None)
+    monkeypatch.setattr(cli.eng, "image_available", lambda image: True)
     cli._upgrade_base(cfg, "2026.10.0", from_image="localhost/demo-gateway-controller:1.2.0.15")
     assert cfg.image("controller") == f"{LTS}/gateway-controller:2026.10.0"
 
@@ -169,8 +169,8 @@ def test_cli_tag_does_not_move_last_build(tmp_path: Path) -> None:
 
 def test_cli_upgrade_base_reports_missing_images(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "aigw.yaml").write_text("gateway: {version: '1.2.1', name: demo}\n")
-    monkeypatch.setattr(cli.dk, "check_docker", lambda: None)
-    monkeypatch.setattr(cli.dk, "image_available", lambda image: "gateway-runtime" not in image)
+    monkeypatch.setattr(cli.eng, "check", lambda: None)
+    monkeypatch.setattr(cli.eng, "image_available", lambda image: "gateway-runtime" not in image)
     result = CliRunner().invoke(cli.app, ["upgrade", "-f", str(tmp_path / "aigw.yaml"), "--base", "2026.09.24",
                                           "--dry-run"])
     assert result.exit_code == 1

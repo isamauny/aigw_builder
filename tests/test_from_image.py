@@ -58,9 +58,9 @@ def test_config_from_custom_registry(tmp_path: Path) -> None:
 
 def test_config_from_image_rejects_non_ap_names(tmp_path: Path) -> None:
     bases = {"controller": f"{PUBLIC}/gateway-controller:1.2.1"}
-    with pytest.raises(ConfigError, match="not a controller image built by ap"):
+    with pytest.raises(ConfigError, match="not a gateway build's controller image"):
         config_from_image(f"{PUBLIC}/gateway-controller:1.2.1", bases, tmp_path)
-    with pytest.raises(ConfigError, match="not a controller image built by ap"):
+    with pytest.raises(ConfigError, match="not a gateway build's controller image"):
         config_from_image("localhost/gw-gateway-runtime:1.2.1", bases, tmp_path)
 
 

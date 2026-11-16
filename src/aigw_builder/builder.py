@@ -1,19 +1,25 @@
-"""Plan and run a gateway image build via `ap gateway image build`."""
+"""Plan and run a gateway image build.
+
+A build has two steps, both run with the selected container engine (docker, podman or buildah):
+  1. the gateway-builder image reads build.yaml from a workspace directory, compiles the policy engine with every
+     policy, and writes two build contexts to <workspace>/output (gateway-runtime/ and gateway-controller/);
+  2. the two images are built from those contexts (and pushed, if asked).
+"""
 
 from __future__ import annotations
 
-import os
 import re
+import shlex
 import shutil
-import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import docker_utils as dk
-from .buildfile import render
+from . import engine as eng
+from .buildfile import render, workspace_policy_path
 from .config import BASE_IMAGE_RE, COMPONENTS, Config, PolicyRef
-from .image_inspect import ImageInventory, inspect_image
+from .image_inspect import BASE_IMAGE_LABEL, ImageInventory, inspect_image
 from .outdated import new_policies
 from .resolver import DiffRow, ResolvedPolicy, ResolveError, Resolver, merge
 
@@ -57,7 +63,7 @@ def resolve_baseline(cfg: Config, from_image: Optional[str]) -> Tuple[str, bool]
         return cfg.image("controller"), True
     if from_image == LAST_BUILD:
         image = cfg.last_build_image
-        if not dk.image_exists(image):
+        if not eng.image_exists(image):
             raise BuildError(
                 f"no previous build of this config found locally ({image}). Build it first, or pass "
                 "--from <controller image> to start from another image."
@@ -66,7 +72,6 @@ def resolve_baseline(cfg: Config, from_image: Optional[str]) -> Tuple[str, bool]
     return from_image, True
 
 
-BASE_IMAGE_LABEL = "build.base-image"
 BUILDER_VERSION_LABEL = "build.builder-version"
 SNAPSHOT_RE = re.compile(r"-snapshot$", re.IGNORECASE)
 
@@ -74,7 +79,8 @@ SNAPSHOT_RE = re.compile(r"-snapshot$", re.IGNORECASE)
 def base_images_from_labels(controller: Dict[str, str], runtime: Dict[str, str],
                             image_available: Optional[Callable[[str], bool]] = None,
                             log: Callable[[str], None] = print) -> Dict[str, str]:
-    """Base images of an `ap` build, from the labels ap puts on the built controller and runtime images.
+    """Base images of an earlier gateway build (by aigw-builder or `ap`), from the labels that the gateway builder's
+    Dockerfiles put on the built controller and runtime images.
 
     The builder image is not recorded as such; it shares the controller's prefix and is tagged with the builder
     version. That version is what the builder reports about itself, which is not always a published tag (e.g.
@@ -104,20 +110,20 @@ def base_images_from_labels(controller: Dict[str, str], runtime: Dict[str, str],
 
 
 def base_images_of(image: str, pull: bool = True, log: Callable[[str], None] = print) -> Dict[str, str]:
-    """Base images an earlier `ap` build of this controller image (and its sibling runtime image) was made from."""
-    dk.check_docker()
-    dk.ensure_image(image, pull_if_missing=pull)
+    """Base images an earlier build of this controller image (and its sibling runtime image) was made from."""
+    eng.check()
+    eng.ensure_image(image, pull_if_missing=pull)
     runtime = image.replace("-gateway-controller:", "-gateway-runtime:")
-    runtime_labels = dk.image_labels(runtime) if runtime != image and dk.image_exists(runtime) else {}
-    images = base_images_from_labels(dk.image_labels(image), runtime_labels, dk.image_available, log)
+    runtime_labels = eng.image_labels(runtime) if runtime != image and eng.image_exists(runtime) else {}
+    images = base_images_from_labels(eng.image_labels(image), runtime_labels, eng.image_available, log)
     if not images:
-        raise BuildError(f"{image} has no {BASE_IMAGE_LABEL} label, so it was not built by `ap` (a stock image?); "
+        raise BuildError(f"{image} has no {BASE_IMAGE_LABEL} label, so it is not a gateway build (a stock image?); "
                          "pass -f <config> to say which base images to build on")
     return images
 
 
 def base_prefix_from(image: str, labels: Dict[str, str]) -> Optional[str]:
-    """Registry prefix of the base images a controller image was built on: from ap's build.base-image label, or
+    """Registry prefix of the base images a controller image was built on: from the build.base-image label, or
     from the reference itself for a stock image (<prefix>/gateway-controller:<tag>). None if neither tells."""
     m = BASE_IMAGE_RE.match(labels.get(BASE_IMAGE_LABEL, "")) or BASE_IMAGE_RE.match(image)
     return m["prefix"] if m else None
@@ -125,9 +131,9 @@ def base_prefix_from(image: str, labels: Dict[str, str]) -> Optional[str]:
 
 def base_prefix_of(image: str, pull: bool = True, platform: Optional[str] = None) -> Optional[str]:
     """base_prefix_from for an image, pulled first if needed."""
-    dk.check_docker()
-    dk.ensure_image(image, pull_if_missing=pull, platform=platform)
-    return base_prefix_from(image, dk.image_labels(image))
+    eng.check()
+    eng.ensure_image(image, pull_if_missing=pull, platform=platform)
+    return base_prefix_from(image, eng.image_labels(image))
 
 
 def resolve_base(resolver: Resolver, inventory: ImageInventory, cfg: Config) -> Tuple[Dict[str, ResolvedPolicy], List[str]]:
@@ -208,65 +214,68 @@ def _plan_build(cfg: Config, resolver: Resolver, include_base: Optional[bool], p
                      baseline_image=image)
 
 
-def ap_command(cfg: Config, workdir: Path) -> List[str]:
-    out = cfg.output
-    cmd = ["ap", "gateway", "image", "build", "--path", str(workdir), "--name", cfg.gateway_name,
-           "--repository", out.repository]
-    if out.push:
-        cmd.append("--push")
-    if out.no_cache:
-        cmd.append("--no-cache")
-    if out.platform:
-        cmd += ["--platform", out.platform]
-    if out.output_dir:
-        cmd += ["--output-dir", str(out.output_dir)]
-    return cmd
+SUPPORTED_ARCHS = ("amd64", "arm64")  # the architectures the base images are published for
+
+
+def target_arch(cfg: Config) -> Optional[str]:
+    """CPU architecture of output.platform (linux/<arch>), or None to build for the engine host's own."""
+    platform = cfg.output.platform
+    return platform.split("/")[1] if platform else None
 
 
 def check_platform(cfg: Config) -> None:
-    """Reject `output.platform` settings that `ap gateway image build` cannot honour.
+    """Reject output.platform settings a build cannot honour.
 
-    With --platform, ap (v0.9) always builds with `buildx --push`, and its gateway-builder step compiles the
-    policy-engine binary for the Docker host's architecture only. A non-native or multi-platform target would
-    produce runtime images containing a binary for the wrong CPU.
+    One platform at a time: the gateway builder compiles the policy engine for one architecture per run (TARGETARCH,
+    set from output.platform). Multi-platform images are not supported.
     """
     platform = cfg.output.platform
     if not platform:
         return
     targets = [t.strip() for t in platform.split(",") if t.strip()]
-    host = dk.host_arch()
-    foreign = [t for t in targets if t.split("/")[1:2] != [host]]
-    if len(targets) > 1 or foreign:
-        raise BuildError(
-            f"output.platform {platform!r} is not supported: `ap` compiles the policy engine for the Docker "
-            f"host's architecture only (linux/{host}), so other platforms would get a binary for the wrong CPU. "
-            f"Remove output.platform, or build on a linux/{targets[0].split('/')[-1]} host."
-        )
-    if not cfg.output.push:
-        raise BuildError(
-            "output.platform makes `ap` build with `buildx --push`, so it needs push: true (or --push) and a "
-            "registry in output.repository. Remove output.platform to build a local image."
-        )
+    if len(targets) > 1:
+        raise BuildError(f"output.platform {platform!r}: multi-platform images are not supported; give a single "
+                         f"platform such as linux/amd64, and build once per platform")
+    parts = targets[0].split("/")
+    if len(parts) != 2 or parts[0] != "linux" or parts[1] not in SUPPORTED_ARCHS:
+        raise BuildError(f"output.platform {platform!r}: must be one of "
+                         f"{', '.join('linux/' + a for a in SUPPORTED_ARCHS)}")
+    cfg.output.platform = targets[0]
 
 
 def preflight(cfg: Config, log=print) -> None:
-    if not shutil.which("ap"):
-        raise BuildError("`ap` CLI not found on PATH (see https://github.com/wso2/api-platform/releases)")
-    dk.check_docker()
+    """Check the engine and pull the base images, so registry problems show before the long builder run."""
+    eng.check()
+    arch = target_arch(cfg)
+    host = eng.host_arch() if arch else None
+    if arch and arch != host:
+        log(f"building linux/{arch} images on a linux/{host} host: the policy engine is cross-compiled, but the "
+            "runtime image's RUN steps need emulation (QEMU / binfmt) in the container engine")
     for component in COMPONENTS:
         image = cfg.image(component)
-        if dk.ensure_image(image, pull_if_missing=True, platform=cfg.output.platform):
+        # The builder runs on the host's own architecture; only the two base images are for the target platform.
+        if eng.ensure_image(image, pull_if_missing=True, platform=None if component == "builder" else cfg.output.platform):
             log(f"pulled {image}")
 
 
 MANIFEST_FILE = "build-manifest.yaml"
+CONTEXTS = ("gateway-runtime", "gateway-controller")  # build contexts written by the builder, in build order
+# The builder's workspace is mounted into a container, so it lives under the home directory: Docker Desktop,
+# Rancher Desktop and podman machine share it with their VM on macOS, unlike the system temp directory.
+WORKSPACE_ROOT = Path.home() / ".cache" / "aigw-builder" / "workspaces"
+
+
+class StepFailed(BuildError):
+    def __init__(self, step: str, code: int) -> None:
+        self.code = code
+        super().__init__(f"{step} failed (exit {code})")
 
 
 def write_build_file(plan: BuildPlan) -> Path:
     """Write build.yaml into the build-files directory and drop any manifest from an earlier build.
 
-    `ap` builds from this directory and writes build-manifest.yaml (exact policies baked into the image) next
-    to build.yaml, so both stay on disk for review. A stale manifest is removed first so the two never disagree.
+    The builder writes build-manifest.yaml (exact policies baked into the image), which is copied next to
+    build.yaml, so both stay on disk for review. A stale manifest is removed first so the two never disagree.
     """
     directory = plan.cfg.build_files_dir
     directory.mkdir(parents=True, exist_ok=True)
@@ -276,15 +285,76 @@ def write_build_file(plan: BuildPlan) -> Path:
     return path
 
 
-def run_build(plan: BuildPlan, log=print) -> int:
+def prepare_workspace(plan: BuildPlan, workspace: Path) -> None:
+    """Lay out the builder's workspace: build.yaml, a copy of each local policy under policies/, empty output/."""
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "output").mkdir(exist_ok=True)
+    for p in plan.policies:
+        if p.kind == "local":
+            shutil.copytree(p.ref, workspace / workspace_policy_path(p.name))
+    (workspace / "build.yaml").write_text(render(plan.cfg, plan.policies, workspace=True))
+
+
+@dataclass
+class BuildSteps:
+    """The commands of a build, in order. `cleanup` runs after the builder step, even when it fails."""
+    engine: str
+    builder: List[List[str]]
+    cleanup: List[List[str]]
+    images: List[List[str]]
+    push: List[List[str]]
+
+    def all(self) -> List[List[str]]:
+        return self.builder + self.cleanup + self.images + self.push
+
+
+def build_steps(cfg: Config, workspace: Path) -> BuildSteps:
+    engine = eng.current()
+    builder, cleanup = engine.builder_commands(cfg.image("builder"), workspace, cfg.image("controller"),
+                                               cfg.image("runtime"), eng.builder_env(target_arch(cfg)))
+    by_context = dict(zip(("gateway-controller", "gateway-runtime"), cfg.output_images()))
+    images = [engine.build_command(by_context[c], workspace / "output" / c, cfg.output.platform, cfg.output.no_cache)
+              for c in CONTEXTS]
+    push = [engine.push_command(by_context[c]) for c in CONTEXTS] if cfg.output.push else []
+    return BuildSteps(engine.binary, builder, cleanup, images, push)
+
+
+def _run(cmds: List[List[str]], step: str, log, env: Optional[Dict[str, str]] = None) -> None:
+    for cmd in cmds:
+        log("$ " + shlex.join(cmd))
+        code = eng.stream(cmd, env)
+        if code != 0:
+            raise StepFailed(step, code)
+
+
+def run_build(plan: BuildPlan, log=print) -> None:
+    """Run the build in a fresh workspace; raises StepFailed (with the exit code) if a step fails."""
     cfg = plan.cfg
-    build_file = write_build_file(plan)
-    if cfg.output.output_dir:
-        cfg.output.output_dir.mkdir(parents=True, exist_ok=True)
-    cmd = ap_command(cfg, build_file.parent)
-    env = dict(os.environ)
-    builder = cfg.output.buildx_builder or dk.loading_builder(log=log)
-    if builder:
-        env["BUILDX_BUILDER"] = builder
-    log(("BUILDX_BUILDER=" + builder + " " if builder else "") + "$ " + " ".join(cmd))
-    return subprocess.run(cmd, env=env).returncode
+    write_build_file(plan)
+    WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(prefix="build-", dir=WORKSPACE_ROOT))
+    try:
+        prepare_workspace(plan, workspace)
+        steps = build_steps(cfg, workspace)
+        log("running the gateway builder (compiles the policy engine with every policy; this takes a while)")
+        try:
+            _run(steps.builder, "gateway builder", log)
+        finally:
+            for cmd in steps.cleanup:
+                eng.run(cmd, check=False)
+        manifest = workspace / MANIFEST_FILE
+        if manifest.is_file():
+            shutil.copyfile(manifest, cfg.build_files_dir / MANIFEST_FILE)
+        missing = [c for c in CONTEXTS if not (workspace / "output" / c).is_dir()]
+        if missing:
+            raise BuildError(f"the gateway builder did not write {', '.join('output/' + c for c in missing)}")
+        if cfg.output.output_dir:
+            shutil.copytree(workspace / "output", cfg.output.output_dir, dirs_exist_ok=True)
+            log(f"builder output copied to {cfg.output.output_dir}")
+        _run(steps.images, "image build", log, eng.current().build_env(cfg.output.buildx_builder, log=log))
+        _run(steps.push, "image push", log)
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+        if workspace.exists():
+            log(f"could not remove the workspace {workspace} (files the builder container wrote as root?); "
+                "delete it by hand")

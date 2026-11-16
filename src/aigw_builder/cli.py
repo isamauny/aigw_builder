@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import shlex
 import sys
 from collections import Counter
 from pathlib import Path
@@ -16,13 +17,14 @@ from rich.syntax import Syntax
 from rich.table import Table
 
 from . import __version__
-from .builder import (BASE_IMAGE_LABEL, LAST_BUILD, MANIFEST_FILE, BuildError, ap_command, base_images_of,
-                      base_prefix_of, check_platform, plan_build, preflight, run_build, write_build_file)
+from .builder import (BASE_IMAGE_LABEL, LAST_BUILD, MANIFEST_FILE, BuildError, StepFailed, base_images_of,
+                      base_prefix_of, build_steps, check_platform, plan_build, preflight, run_build,
+                      write_build_file)
 from .outdated import OutdatedRow, new_policies, rows_for_image, rows_for_policies
 from .config import (IMAGE_SOURCES, TAG_RE, UPGRADE_LEVELS, Config, ConfigError, canonical_source,
                      config_from_image, is_local_repository, load_config, parse_config, retag_base_images)
-from . import docker_utils as dk
-from .docker_utils import DockerError
+from . import engine as eng
+from .engine import ENGINE_ENV, EngineError
 from .hub import HubError, HubNotFound, PolicyHubClient, PolicySummary
 from .image_inspect import InspectError, inspect_image
 from .resolver import ResolveError, Resolver, diff_status
@@ -64,6 +66,21 @@ def _load(config: Path) -> Config:
     for w in cfg.warnings:
         err.print(f"[yellow]warning:[/] {cfg.source.name}: {w}")
     return cfg
+
+
+ENGINE_HELP = ("Container engine that pulls, runs and builds the images: docker (default), podman or buildah, or "
+               "the path to one of them.")
+
+
+def _engine_option():
+    return typer.Option(None, "--engine", envvar=ENGINE_ENV, metavar="docker|podman|buildah", help=ENGINE_HELP)
+
+
+def _use_engine(spec: Optional[str]) -> None:
+    try:
+        eng.select(spec)
+    except EngineError as exc:
+        raise _fail(str(exc), 2)
 
 
 def _short(text: str, width: int = 90) -> str:
@@ -225,8 +242,10 @@ def inspect(
     config: Optional[Path] = typer.Option(None, "--file", "-f", help="Inspect the base image of this config and diff."),
     pull: bool = typer.Option(True, "--pull/--no-pull", help="Pull the image if it is not available locally."),
     as_json: bool = typer.Option(False, "--json", help="Output JSON."),
+    engine: Optional[str] = _engine_option(),
 ) -> None:
     """List the policies already baked into a gateway (controller) image."""
+    _use_engine(engine)
     if bool(image) == bool(config):
         raise _fail("give either an IMAGE or --file <config>")
     if config:
@@ -234,12 +253,14 @@ def inspect(
         return
     try:
         inv = inspect_image(image, pull=pull)
-    except (InspectError, DockerError) as exc:
+    except (InspectError, EngineError) as exc:
         raise _fail(str(exc))
     if as_json:
-        console.print_json(json.dumps({"image": inv.image, "source": inv.source,
+        console.print_json(json.dumps({"image": inv.image, "base_image": inv.base_image, "source": inv.source,
                                        "policies": [p.to_dict() for p in inv.policies]}))
         return
+    console.print(f"[bold]Base image[/] {inv.base_image}" if inv.base_image
+                  else f"[bold]Base image[/] none [dim](no {BASE_IMAGE_LABEL} label: a stock image)[/]")
     table = Table(title=f"{inv.image} - {len(inv.policies)} policies (from {inv.source})")
     table.add_column("Name", style="bold")
     table.add_column("Version")
@@ -260,7 +281,7 @@ def _inspect_against_config(cfg: Config, pull: bool, as_json: bool) -> None:
         inv = inspect_image(image, pull=pull, platform=cfg.output.platform)
         with _hub() as hub:
             configured, errors = Resolver(hub).resolve_all(cfg.policies)
-    except (InspectError, DockerError, HubError, ResolveError) as exc:
+    except (InspectError, EngineError, HubError, ResolveError) as exc:
         raise _fail(str(exc))
     installed = inv.by_name()
     rows = []
@@ -378,7 +399,7 @@ def _make_plan(cfg: Config, include_base: Optional[bool], pull: bool = True, upg
         with _hub() as hub:
             return plan_build(cfg, Resolver(hub), include_base=include_base, pull=pull, upgrade=upgrade,
                               from_image=from_image, include_new=include_new)
-    except (InspectError, DockerError, HubError, ResolveError, BuildError) as exc:
+    except (InspectError, EngineError, HubError, ResolveError, BuildError) as exc:
         raise _fail(str(exc))
 
 
@@ -393,9 +414,12 @@ def _report_errors(plan) -> None:
 @app.command()
 def validate(
     config: Path = typer.Option(Path("aigw.yaml"), "--file", "-f", help="Build config."),
-    skip_base: bool = typer.Option(False, "--skip-base", help="Do not inspect the base image (no Docker needed)."),
+    skip_base: bool = typer.Option(False, "--skip-base",
+                                   help="Do not inspect the base image (no container engine needed)."),
+    engine: Optional[str] = _engine_option(),
 ) -> None:
     """Check the config and resolve every policy to an exact version."""
+    _use_engine(engine)
     cfg = _load(config)
     plan = _make_plan(cfg, include_base=False if skip_base else None)
     _print_plan(plan)
@@ -429,7 +453,7 @@ def _build_config(config: Optional[Path], from_image: Optional[str], tag: Option
             cfg = config_from_image(
                 from_image, base_images_of(from_image, log=lambda w: console.print(f"[yellow]warning:[/] {w}")),
                 Path.cwd())
-        except (BuildError, DockerError) as exc:
+        except (BuildError, EngineError) as exc:
             raise _fail(str(exc))
         except ConfigError as exc:
             raise _fail("; ".join(exc.errors), 2)
@@ -452,10 +476,10 @@ def _from_image_prefix(cfg: Config, from_image: str) -> Optional[str]:
     """Registry prefix of the base images the --from image was built on, warning when it is not the config's."""
     image = cfg.last_build_image if from_image == LAST_BUILD else from_image
     try:
-        if from_image == LAST_BUILD and not dk.image_exists(image):
+        if from_image == LAST_BUILD and not eng.image_exists(image):
             return None  # planning reports the missing previous build
         prefix = base_prefix_of(image, pull=from_image != LAST_BUILD, platform=cfg.output.platform)
-    except DockerError as exc:
+    except EngineError as exc:
         raise _fail(str(exc))
     if prefix is None:
         console.print(f"[yellow]warning:[/] cannot tell which registry {image} was built from (no "
@@ -482,14 +506,14 @@ def _upgrade_base(cfg: Config, tag: str, source: Optional[str] = None, from_imag
         console.print(f"[dim]Base images are already at {tag} ({cfg.registry_prefix}).[/]")
         return
     try:
-        dk.check_docker()
-        missing = [new for _, new in changes.values() if not dk.image_available(new)]
-    except DockerError as exc:
+        eng.check()
+        missing = [new for _, new in changes.values() if not eng.image_available(new)]
+    except EngineError as exc:
         raise _fail(str(exc))
     if missing:
-        hosts = sorted({dk.registry_host(m) for m in missing})
+        hosts = sorted({eng.registry_host(m) for m in missing})
         raise _fail(f"--base {tag}: image(s) not found: {', '.join(missing)}. Check the tag, and that you are "
-                    f"logged in with `docker login {' / '.join(hosts)}`")
+                    f"logged in with `{eng.current().name} login {' / '.join(hosts)}`")
     switched = ""
     if (cfg.image_source, cfg.registry_prefix) != (old_source, old_prefix):
         switched = f", {old_source} ({old_prefix}) -> {cfg.image_source} ({cfg.registry_prefix})"
@@ -500,7 +524,8 @@ def _upgrade_base(cfg: Config, tag: str, source: Optional[str] = None, from_imag
 
 def _run_build(config: Optional[Path], dry_run: bool, push: bool, upgrade: Optional[str], from_image: Optional[str],
                tag: Optional[str] = None, include_new: bool = False, base: Optional[str] = None,
-               source: Optional[str] = None) -> None:
+               source: Optional[str] = None, engine: Optional[str] = None) -> None:
+    _use_engine(engine)
     _check_level(upgrade)
     if source and not base:
         raise _fail("--source needs --base <tag>: public, LTS and STS images use different tags")
@@ -520,12 +545,12 @@ def _run_build(config: Optional[Path], dry_run: bool, push: bool, upgrade: Optio
         cfg.output.push = True
     try:
         check_platform(cfg)
-    except (BuildError, DockerError) as exc:
+    except (BuildError, EngineError) as exc:
         raise _fail(str(exc))
     if not dry_run:
         try:
             preflight(cfg, log=lambda m: console.print(f"[dim]{m}[/]"))
-        except (BuildError, DockerError) as exc:
+        except (BuildError, EngineError) as exc:
             raise _fail(str(exc))
     plan = _make_plan(cfg, include_base=None, upgrade=upgrade, from_image=from_image, include_new=include_new)
     _print_plan(plan)
@@ -535,16 +560,21 @@ def _run_build(config: Optional[Path], dry_run: bool, push: bool, upgrade: Optio
         build_file = write_build_file(plan)
         console.rule("build.yaml")
         console.print(Syntax(plan.build_yaml(), "yaml"))
+        console.rule(f"build commands ({eng.current().binary})")
+        for cmd in build_steps(cfg, Path("<workspace>")).all():
+            console.print("$ " + shlex.join(cmd), markup=False, highlight=False)
         console.rule()
-        console.print("$ " + " ".join(ap_command(cfg, build_file.parent)))
+        console.print("<workspace> is a fresh directory holding build.yaml (local policies under policies/) and "
+                      "the builder's output/.", style="dim")
         console.print(f"Dry run: nothing built. build.yaml saved for review: [bold]{_rel(build_file)}[/]")
         return
 
-    code = run_build(plan, log=lambda m: console.print(f"[dim]{m}[/]"))
     files = cfg.build_files_dir
-    if code != 0:
+    try:
+        run_build(plan, log=lambda m: console.print(m, style="dim", markup=False, highlight=False))
+    except (BuildError, EngineError, OSError) as exc:
         console.print(f"build.yaml kept for review: [bold]{_rel(files / 'build.yaml')}[/]")
-        raise _fail(f"ap gateway image build failed (exit {code})", code)
+        raise _fail(str(exc), exc.code if isinstance(exc, StepFailed) else 1)
     where = f"pushed to {cfg.output.repository}" if cfg.output.push else "local images, not pushed"
     console.print(f"[green]Build complete[/] ({where}):")
     for img in plan.output_images():
@@ -552,7 +582,7 @@ def _run_build(config: Optional[Path], dry_run: bool, push: bool, upgrade: Optio
     console.print("Build files for review:")
     for name in ("build.yaml", MANIFEST_FILE):
         f = files / name
-        console.print(f"  {_rel(f)}" + ("" if f.exists() else "  [yellow](not written by ap)[/]"))
+        console.print(f"  {_rel(f)}" + ("" if f.exists() else "  [yellow](not written by the gateway builder)[/]"))
     console.print(f"[dim]Verify with: aigw-builder inspect {plan.output_images()[0]}[/]")
 
 
@@ -569,14 +599,20 @@ CONFIG_HELP = "Build config (default: aigw.yaml; not needed with --from <image> 
 @app.command()
 def build(
     config: Optional[Path] = typer.Option(None, "--file", "-f", help=CONFIG_HELP),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Write and print build.yaml and the ap command without building."),
+    dry_run: bool = typer.Option(False, "--dry-run",
+                                 help="Write and print build.yaml and the build commands without building."),
     push: bool = typer.Option(False, "--push", help="Push the images to output.repository (default: local only)."),
     upgrade: Optional[str] = typer.Option(None, "--upgrade", help=UPGRADE_HELP + " Overrides upgrade_base_policies."),
     from_image: Optional[str] = typer.Option(None, "--from", help=FROM_HELP),
     tag: Optional[str] = typer.Option(None, "--tag", help=TAG_HELP),
+    engine: Optional[str] = _engine_option(),
 ) -> None:
-    """Resolve policies, generate build.yaml and run `ap gateway image build` (local images by default)."""
-    _run_build(config, dry_run, push, upgrade, from_image, tag)
+    """Resolve policies, generate build.yaml, and build the controller and runtime images (local by default).
+
+    The gateway builder runs in a container to compile the policies, then the two images are built from its
+    output, all with --engine (docker by default; podman and buildah work too).
+    """
+    _run_build(config, dry_run, push, upgrade, from_image, tag, engine=engine)
 
 
 @app.command()
@@ -599,6 +635,7 @@ def upgrade(
                                               "(lts/sts: WSO2 long-/short-term support images). Default: the "
                                               "registry the --from image was built on, else the config's "
                                               "image_source."),
+    engine: Optional[str] = _engine_option(),
 ) -> None:
     """Rebuild with the carried-over policies upgraded to newer releases (like `brew upgrade`).
 
@@ -611,7 +648,7 @@ def upgrade(
     """
     if to == "none":
         raise _fail("--to must be patch, minor or latest")
-    _run_build(config, dry_run, push, to, from_image, tag, include_new, base, source)
+    _run_build(config, dry_run, push, to, from_image, tag, include_new, base, source, engine)
 
 
 @app.command()
@@ -624,11 +661,13 @@ def outdated(
                                   help="Also list Policy Hub policies that are not in the image or config."),
     pull: bool = typer.Option(True, "--pull/--no-pull", help="Pull the image if it is not available locally."),
     as_json: bool = typer.Option(False, "--json", help="Output JSON."),
+    engine: Optional[str] = _engine_option(),
 ) -> None:
     """Compare an image's policies with the newest releases on the Policy Hub (like `brew outdated`).
 
     Also lists policies published on the Policy Hub that the image (or config) does not include yet.
     """
+    _use_engine(engine)
     if bool(image) == bool(config):
         raise _fail("give either an IMAGE or --file <config>")
     if from_image and not config:
@@ -652,7 +691,7 @@ def outdated(
                 present = [p.name for p in plan.policies] + cfg.exclude_base_policies
             if show_new:
                 new = new_policies(resolver, present)
-    except (InspectError, DockerError, HubError, ResolveError, BuildError) as exc:
+    except (InspectError, EngineError, HubError, ResolveError, BuildError) as exc:
         raise _fail(str(exc))
 
     shown = rows if show_all else [r for r in rows if r.outdated or r.status == "unknown"]
