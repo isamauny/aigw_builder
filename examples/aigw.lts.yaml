@@ -7,14 +7,14 @@
 # Before building:
 #   docker login registry.wso2.com      # base images (aigw-builder never handles credentials)
 #
-#   aigw-builder build -f aigw.yaml     # -> localhost/demo-ai-gateway-gateway-{controller,runtime}:1.2.0.12
+#   aigw-builder build -f aigw.yaml     # -> localhost/demo-ai-gateway-gateway-{controller,runtime}:1.2.0.27
 #   To publish instead, set output.repository to your registry, `docker login` to it, and add --push.
 
 gateway:
-  version: "1.2.0-last"
+  version: "1.2.0.27"
   name: demo-ai-gateway
 
-image_source: lts                     
+image_source: lts                         # registry.wso2.com/wso2-api-platform/gateway-*
 
 
 images:
@@ -22,18 +22,18 @@ images:
   controller: 1.2.0.27
   runtime: 1.2.0.27
 
-base_policies: keep                       # carry over the policies in the STS base image
+base_policies: keep                       # carry over the policies in the LTS base image
 upgrade_base_policies: minor              # and pick up their latest patch releases at build time
 
 output:
-  #repository: myrepo.acme.com/agent-manager                  
+  #repository: myrepo.acme.com/agent-manager                   # local images only (localhost or local); set a registry to push
   repository: localhost
-  #output_dir: ./dist     # -> dist/gateway-runtime/Dockerfile, dist/gateway-controller/Dockerfile
+  output_dir: ./dist     # -> dist/gateway-runtime/Dockerfile, dist/gateway-controller/Dockerfile
 
 
 policies:
   - name: typesafe-jev-content-safety
   - name: typesafe-jev-mcp-tool-intent-verification
-  - name: typesafe-jev-mcp-tool-result-screening   
-  - name: typesafe-jev-model-routing  
+  - name: typesafe-jev-mcp-tool-result-screening
+  - name: typesafe-jev-model-routing
   - name: typesafe-jev-tool-filtering

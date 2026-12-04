@@ -7,11 +7,11 @@
 # Before building:
 #   docker login registry.wso2.com      # base images (aigw-builder never handles credentials)
 #
-#   aigw-builder build -f aigw.yaml     # -> localhost/demo-ai-gateway-gateway-{controller,runtime}:1.2.0.12
+#   aigw-builder build -f aigw.yaml     # -> localhost/demo-ai-gateway-gateway-{controller,runtime}:2026.10.0
 #   To publish instead, set output.repository to your registry, `docker login` to it, and add --push.
 
 gateway:
-  version: "2026.10.0-up"
+  version: "2026.10.0"
   name: demo-ai-gateway
 
 image_source: sts                         # registry.wso2.com/wso2-api-platform/sts/gateway-*
@@ -34,6 +34,6 @@ output:
 policies:
   - name: typesafe-jev-content-safety
   - name: typesafe-jev-mcp-tool-intent-verification
-  - name: typesafe-jev-mcp-tool-result-screening   
-  - name: typesafe-jev-model-routing  
+  - name: typesafe-jev-mcp-tool-result-screening
+  - name: typesafe-jev-model-routing
   - name: typesafe-jev-tool-filtering

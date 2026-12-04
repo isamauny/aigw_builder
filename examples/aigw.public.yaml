@@ -5,7 +5,7 @@
 # Every available option is documented in config/aigw.reference.yaml (in the aigw-builder repository).
 #
 #   aigw-builder outdated -f aigw.yaml    # what could be upgraded
-#   aigw-builder build -f aigw.yaml       # -> localhost/my-ai-gateway-gateway-{controller,runtime}:1.2.0
+#   aigw-builder build -f aigw.yaml       # -> localhost/my-ai-gateway-gateway-{controller,runtime}:1.2.1
 
 gateway:
   version: "1.2.1"                # required: tag of the base images
