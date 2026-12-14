@@ -5,10 +5,10 @@
 # Every available option is documented in config/aigw.reference.yaml (in the aigw-builder repository).
 #
 #   aigw-builder outdated -f aigw.yaml    # what could be upgraded
-#   aigw-builder build -f aigw.yaml       # -> localhost/my-ai-gateway-gateway-{controller,runtime}:1.2.1
+#   aigw-builder build -f aigw.yaml       # -> localhost/upgraded-ai-gateway-gateway-{controller,runtime}:1.2.0
 
 gateway:
-  version: "1.2.1"                # required: tag of the base images
+  version: "1.2.0"                # required: tag of the base images
   name: upgraded-ai-gateway             # output image name prefix
 
 image_source: public              # ghcr.io/wso2/api-platform/gateway-*:1.2.0, no login needed
@@ -25,3 +25,9 @@ policies:
   - name: typesafe-jev-mcp-tool-result-screening   
   - name: typesafe-jev-model-routing  
   - name: typesafe-jev-tool-filtering
+
+  # Local custom policy: build from a directory instead of the Policy Hub. The directory must contain
+  # policy-definition.yaml; relative paths are resolved from this file's directory. `name` is the policy's
+  # name and `version` is not used. Uncomment and point `path` at your policy:
+  # - name: my-custom-policy
+  #   path: ./policies/my-custom-policy

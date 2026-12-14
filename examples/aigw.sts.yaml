@@ -5,7 +5,7 @@
 # Every available option is documented in config/aigw.reference.yaml (in the aigw-builder repository).
 #
 # Before building:
-#   docker login registry.wso2.com      # base images (aigw-builder never handles credentials)
+#   docker login registry.wso2.com      # base images (aigw-builder reuses this login, never stores it)
 #
 #   aigw-builder build -f aigw.yaml     # -> localhost/demo-ai-gateway-gateway-{controller,runtime}:2026.10.0
 #   To publish instead, set output.repository to your registry, `docker login` to it, and add --push.
@@ -37,3 +37,9 @@ policies:
   - name: typesafe-jev-mcp-tool-result-screening
   - name: typesafe-jev-model-routing
   - name: typesafe-jev-tool-filtering
+
+  # Local custom policy: build from a directory instead of the Policy Hub. The directory must contain
+  # policy-definition.yaml; relative paths are resolved from this file's directory. `name` is the policy's
+  # name and `version` is not used. Uncomment and point `path` at your policy:
+  # - name: my-custom-policy
+  #   path: ./policies/my-custom-policy

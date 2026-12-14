@@ -38,8 +38,8 @@ gateway:
 #   public - public images                                                         (default)
 #   lts    - WSO2 subscription images, long-term support
 #   sts    - WSO2 subscription images, short-term support
-# lts and sts need `docker login registry.wso2.com` (or podman / buildah login) first; aigw-builder never
-# handles registry credentials.
+# lts and sts need `docker login registry.wso2.com` (or podman / buildah login) first; aigw-builder reuses that
+# login (`outdated` reads it to list newer base image tags) and never asks for or stores credentials.
 # (`supported`, the old name of lts, still works but prints a warning.)
 image_source: public
 
