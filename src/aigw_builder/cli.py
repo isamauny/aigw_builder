@@ -18,9 +18,11 @@ from rich.table import Table
 
 from . import __version__
 from .builder import (BASE_IMAGE_LABEL, LAST_BUILD, MANIFEST_FILE, BuildError, StepFailed, base_images_of,
-                      base_prefix_of, build_steps, check_platform, plan_build, preflight, run_build,
-                      write_build_file)
-from .outdated import OutdatedRow, new_policies, rows_for_image, rows_for_policies
+                      base_prefix_of, build_steps, check_platform, plan_build, preflight, recorded_base_images,
+                      run_build, write_build_file)
+from .outdated import (BaseImageRow, OutdatedRow, base_upgrade_tag, new_policies, rows_for_base_images,
+                       rows_for_image, rows_for_policies)
+from .registry import RegistryClient, find_credentials
 from .config import (IMAGE_SOURCES, TAG_RE, UPGRADE_LEVELS, Config, ConfigError, canonical_source,
                      config_from_image, is_local_repository, load_config, parse_config, retag_base_images)
 from . import engine as eng
@@ -659,13 +661,17 @@ def outdated(
     show_all: bool = typer.Option(False, "--all", "-a", help="Also list policies that are up to date."),
     show_new: bool = typer.Option(True, "--new/--no-new",
                                   help="Also list Policy Hub policies that are not in the image or config."),
+    check_base: bool = typer.Option(True, "--base-images/--no-base-images",
+                                    help="Also check the registry for newer base images (gateway-builder, "
+                                         "-controller, -runtime), using your existing engine login."),
     pull: bool = typer.Option(True, "--pull/--no-pull", help="Pull the image if it is not available locally."),
     as_json: bool = typer.Option(False, "--json", help="Output JSON."),
     engine: Optional[str] = _engine_option(),
 ) -> None:
     """Compare an image's policies with the newest releases on the Policy Hub (like `brew outdated`).
 
-    Also lists policies published on the Policy Hub that the image (or config) does not include yet.
+    Also lists policies published on the Policy Hub that the image (or config) does not include yet, and
+    newer tags of the base images in their registry (patch and minor releases, and the latest one).
     """
     _use_engine(engine)
     if bool(image) == bool(config):
@@ -673,6 +679,7 @@ def outdated(
     if from_image and not config:
         raise _fail("--from needs --file <config>; to check an image on its own, pass it as IMAGE")
     new = []
+    base_images: Dict[str, str] = {}
     try:
         with _hub() as hub:
             resolver = Resolver(hub)
@@ -681,6 +688,8 @@ def outdated(
                 title = inv.image
                 rows = rows_for_image(resolver, inv)
                 present = [p.name for p in inv.policies]
+                if check_base:
+                    base_images = recorded_base_images(inv.image)
             else:
                 cfg = _load(config)
                 plan = plan_build(cfg, resolver, pull=pull, upgrade="none", from_image=from_image)
@@ -689,18 +698,32 @@ def outdated(
                 rows = rows_for_policies(resolver, plan.policies)
                 # Base policies the config deliberately excludes are not "new".
                 present = [p.name for p in plan.policies] + cfg.exclude_base_policies
+                base_images = cfg.images()
             if show_new:
                 new = new_policies(resolver, present)
     except (InspectError, EngineError, HubError, ResolveError, BuildError) as exc:
         raise _fail(str(exc))
 
+    base_rows: List[BaseImageRow] = []
+    if check_base and base_images:
+        kind = eng.current().kind
+        with RegistryClient(credentials=lambda repo: find_credentials(repo, kind)) as registry:
+            base_rows = rows_for_base_images(base_images, registry.list_tags, eng.current().name)
+    elif check_base and image:
+        err.print(f"[yellow]warning:[/] cannot tell which base images {image} was built on; base images not checked")
+
     shown = rows if show_all else [r for r in rows if r.outdated or r.status == "unknown"]
+    shown_base = base_rows if show_all else [r for r in base_rows if r.outdated or r.status == "unknown"]
     if as_json:
         doc: Dict[str, Any] = {"target": title, "policies": [r.to_dict() for r in shown]}
+        if check_base:
+            doc["base_images"] = [r.to_dict() for r in shown_base]
         if show_new:
             doc["new"] = [p.to_dict() for p in new]
         console.print_json(json.dumps(doc))
         return
+    if base_rows:
+        _print_base_outdated(base_rows, shown_base, config, from_image, image)
     n_out = sum(r.outdated for r in rows)
     if not shown:
         console.print(f"[green]All {len(rows)} policies in {title} are up to date.[/]")
@@ -733,6 +756,37 @@ def _print_outdated(title: str, rows: List[OutdatedRow], shown: List[OutdatedRow
             hint += f" --from {from_image}"
         console.print(f"[dim]Upgrade with: aigw-builder upgrade {hint} --to patch|minor|latest "
                       "(minor stays within the current major)[/]")
+
+
+def _print_base_outdated(rows: List[BaseImageRow], shown: List[BaseImageRow], config: Optional[Path],
+                         from_image: Optional[str], image: Optional[str]) -> None:
+    n_out = sum(r.outdated for r in rows)
+    if not shown:
+        console.print(f"[green]Base images are up to date:[/] {', '.join(r.image for r in rows)}")
+        return
+    table = Table(title=f"Base images: {n_out} of {len(rows)} outdated")
+    table.add_column("Image", style="bold")
+    table.add_column("Current")
+    table.add_column("Patch")
+    table.add_column("Minor")
+    table.add_column("Latest")
+    table.add_column("Status")
+    for r in shown:
+        style = {"major": "red", "minor": "yellow", "patch": "cyan", "up to date": "dim", "unknown": "red"}[r.status]
+        table.add_row(r.repository, r.current or "?", r.patch or "", r.minor or "", r.latest or "",
+                      f"[{style}]{r.status}[/]")
+    console.print(table)
+    for r in shown:
+        if r.note:
+            console.print(f"[dim]{r.component}: {r.note}[/]")
+    if n_out:
+        target = base_upgrade_tag(rows) or "<tag>"
+        if image:
+            hint = f"--from {image} --tag <new tag>"
+        else:
+            hint = f"-f {config}" + (f" --from {from_image}" if from_image else "")
+        console.print(f"[dim]Move to a newer gateway release with: aigw-builder upgrade {hint} --base {target} "
+                      "(the config file is not changed)[/]")
 
 
 def _print_new(title: str, new: List[PolicySummary]) -> None:

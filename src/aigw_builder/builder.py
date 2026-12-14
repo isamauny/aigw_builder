@@ -122,6 +122,20 @@ def base_images_of(image: str, pull: bool = True, log: Callable[[str], None] = p
     return images
 
 
+def recorded_base_images(image: str) -> Dict[str, str]:
+    """Base images of a controller image already in the local store, for `outdated`: from its labels (nothing is
+    pulled or probed; a -snapshot builder version is read as its release), or the image itself for a stock base
+    image (<prefix>/gateway-controller:<tag>). Empty if neither tells."""
+    runtime = image.replace("-gateway-controller:", "-gateway-runtime:")
+    runtime_labels = eng.image_labels(runtime) if runtime != image and eng.image_exists(runtime) else {}
+    images = base_images_from_labels(eng.image_labels(image), runtime_labels)
+    if images:
+        images["builder"] = SNAPSHOT_RE.sub("", images["builder"])
+        return images
+    m = BASE_IMAGE_RE.match(image)
+    return {m["component"]: image} if m and m["component"] in COMPONENTS else {}
+
+
 def base_prefix_from(image: str, labels: Dict[str, str]) -> Optional[str]:
     """Registry prefix of the base images a controller image was built on: from the build.base-image label, or
     from the reference itself for a stock image (<prefix>/gateway-controller:<tag>). None if neither tells."""

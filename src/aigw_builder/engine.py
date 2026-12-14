@@ -60,6 +60,54 @@ def stream(cmd: List[str], env: Optional[Dict[str, str]] = None) -> int:
         raise EngineError(f"{cmd[0]} not found on PATH") from exc
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>78]")
+
+
+def show_progress() -> bool:
+    """Whether pulls can draw progress bars: stderr is a terminal and a pseudo-terminal can be opened (POSIX)."""
+    return os.name == "posix" and sys.stderr.isatty()
+
+
+def run_on_terminal(cmd: List[str]) -> Tuple[int, str]:
+    """Run a command on a pseudo-terminal, so it shows its interactive progress, copying what it writes to our
+    stderr as it comes. Returns the exit code and the end of its output as plain text (escape codes removed,
+    progress redraws turned into lines), to explain a failure."""
+    import fcntl
+    import pty
+    import termios
+
+    master, slave = pty.openpty()
+    try:  # draw the bars at the width of the real terminal
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, fcntl.ioctl(sys.stderr.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+    except OSError:
+        pass
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, close_fds=True)
+    except FileNotFoundError as exc:
+        os.close(master)
+        raise EngineError(f"{cmd[0]} not found on PATH") from exc
+    finally:
+        os.close(slave)
+    tail = bytearray()
+    sys.stderr.flush()
+    try:
+        while True:
+            try:
+                data = os.read(master, 65536)
+            except OSError:  # EIO on Linux once the command has closed the terminal
+                break
+            if not data:
+                break
+            os.write(sys.stderr.fileno(), data)
+            tail += data
+            del tail[:-16384]
+    finally:
+        os.close(master)
+        code = proc.wait()
+    text = _ANSI_RE.sub("", tail.decode("utf-8", errors="replace"))
+    return code, "\n".join(part.strip() for part in re.split(r"[\r\n]+", text))
+
+
 def registry_host(image: str) -> str:
     first = image.split("/", 1)[0]
     if "/" in image and ("." in first or ":" in first or first == "localhost"):
@@ -132,13 +180,23 @@ class DockerEngine:
         return self.image_exists(image) or run(self.cmd("manifest", "inspect", image), check=False).returncode == 0
 
     def pull(self, image: str, platform: Optional[str] = None) -> None:
-        cmd = self.cmd("pull", "--quiet")
-        if platform:
-            cmd += ["--platform", platform]
-        proc = run(cmd + [image], check=False)
-        if proc.returncode == 0:
-            return
-        msg = (proc.stderr or proc.stdout).strip()
+        """Pull an image. On a terminal the engine draws its own progress bars (on stderr, so --json output on
+        stdout stays clean); otherwise it pulls quietly after one 'Pulling' line."""
+        opts = ["--platform", platform] if platform else []
+        sys.stdout.flush()
+        if show_progress():
+            print(f"Pulling {image}", file=sys.stderr, flush=True)
+            code, output = run_on_terminal(self.cmd("pull", *opts, image))
+            if code == 0:
+                return
+            lines = [ln for ln in output.splitlines() if ln.strip()]
+            msg = "\n".join(lines[-3:]) or f"exit code {code}"
+        else:
+            print(f"Pulling {image} ...", file=sys.stderr, flush=True)
+            proc = run(self.cmd("pull", "--quiet", *opts, image), check=False)
+            if proc.returncode == 0:
+                return
+            msg = (proc.stderr or proc.stdout).strip()
         lower = msg.lower()
         login = f"{self.name} login {registry_host(image)}"
         if "not found" in lower or "manifest unknown" in lower:

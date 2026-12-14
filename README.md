@@ -7,7 +7,7 @@ A CLI that builds WSO2 API Platform (AI) Gateway images with policies selected f
 - Python 3.11+
 - A container engine: Docker (the default, running), podman, or buildah. See [Choosing a container engine](#choosing-a-container-engine).
 - `git` (used to look up policy release tags)
-- For WSO2 subscription images (LTS or STS): an existing `docker login registry.wso2.com` (or `podman login` / `buildah login`). The tool never handles registry credentials.
+- For WSO2 subscription images (LTS or STS): an existing `docker login registry.wso2.com` (or `podman login` / `buildah login`). The tool never asks for or stores registry credentials: it reuses that login (`outdated` reads it to list the base image tags).
 
 ## Install
 
@@ -126,6 +126,7 @@ aigw-builder outdated ghcr.io/wso2/api-platform/gateway-controller:1.1.0   # pol
 aigw-builder outdated -f aigw.yaml          # policies the config would build (base image + your list)
 aigw-builder outdated -f aigw.yaml --all    # include up-to-date policies
 aigw-builder outdated -f aigw.yaml --no-new # skip the list of new Policy Hub policies
+aigw-builder outdated -f aigw.yaml --no-base-images   # skip the registry check of the base images
 
 aigw-builder upgrade -f aigw.yaml --dry-run # rebuild with base policies moved to newer releases
 aigw-builder upgrade -f aigw.yaml --to patch
@@ -139,7 +140,7 @@ aigw-builder upgrade -f aigw.yaml --from last --to minor
 aigw-builder upgrade -f aigw.yaml --from docker.io/local/demo-ai-gateway-gateway-controller:1.2.0.12
 
 # Upgrade an earlier build as is, without a config: same policies and base images, new tag
-aigw-builder upgrade --from localhost/my-ai-gateway-gateway-controller:1.2.1 --to patch --tag 1.2.1-p1
+aigw-builder upgrade --from localhost/my-ai-gateway-gateway-controller:1.2.0 --to patch --tag 1.2.0-p1
 ```
 
 For each policy, `outdated` shows the newest release at three levels:
@@ -152,6 +153,16 @@ For each policy, `outdated` shows the newest release at three levels:
 
 `upgrade --to patch|minor|latest` (default `minor`) builds with the carried-over base policies moved to that level.
 
+`outdated` also checks the base images (`gateway-builder`, `gateway-controller`, `gateway-runtime`) for newer tags in their registry: the config's base images with `-f`, or, for an IMAGE, the base images recorded in its labels (a stock base image is checked itself). The same three levels apply to the tag's numbers:
+
+- **patch**: same first two numbers (`1.2.*` on public images, `1.2.*.*` on LTS, `2026.10.*` on STS)
+- **minor**: same first number
+- **latest**: the newest tag, which can use a new numbering (`1.2.0` to `2026.09.24` on the public images)
+
+Only numeric tags with as many parts as the current one are compared, so tags such as `latest`, `main-<sha>` or `1.2.0-rc1` are ignored, and a base image whose own tag is not numeric is reported as `unknown`. When base images are outdated, `outdated` suggests `upgrade ... --base <tag>` with the newest same-major tag that all three images have. With `--json` the result is under the `base_images` key; `--no-base-images` skips the check.
+
+Listing tags uses the registry's API and your existing login: for `registry.wso2.com` (LTS and STS), run `docker login registry.wso2.com` (or `podman login`) first. aigw-builder reads that login from the selected engine's auth file or credential helper (`~/.docker/config.json`; for podman and buildah, `auth.json` first), sends it only over HTTPS to the registry's token service, and never stores or prints it. Without a login, the base images are reported as `unknown` with the command to run; the policy check is not affected.
+
 ### Upgrading the base images
 
 `upgrade --base <tag>` also moves the three base images (`gateway-builder`, `gateway-controller`, `gateway-runtime`) to another gateway release, as if `gateway.version` were `<tag>`. Per-component tags under `images` are replaced by `<tag>`, and full image references under `images` keep their repository but get `<tag>`. The plan shows each old and new base image. Before planning, aigw-builder checks that every new image exists in the registry, so a mistyped tag or a missing registry login is reported straight away.
@@ -159,12 +170,12 @@ For each policy, `outdated` shows the newest release at three levels:
 The new base images come from the first of these that applies:
 
 1. `--source public|lts|sts`: that image source's registry (`registries.<source>.prefix` if you set one).
-2. With `--from <image>` or `--from last`: the registry that image was built on. aigw-builder reads it from the `build.base-image` label that the gateway build puts on the images it builds, or from the reference itself for a stock image such as `ghcr.io/wso2/api-platform/gateway-controller:1.2.1`. If that registry is not the config's, a warning says so. A registry that is neither a configured nor a default one, such as a mirror, is used as is.
+2. With `--from <image>` or `--from last`: the registry that image was built on. aigw-builder reads it from the `build.base-image` label that the gateway build puts on the images it builds, or from the reference itself for a stock image such as `ghcr.io/wso2/api-platform/gateway-controller:1.2.0`. If that registry is not the config's, a warning says so. A registry that is neither a configured nor a default one, such as a mirror, is used as is.
 3. Otherwise, the config's `image_source`. Without a config, that is the registry of the `--from` image anyway.
 
 When the registry changes, every `images` override is dropped, because it points at the old registry. `--source` needs `--base`, because public, LTS and STS images use different tags.
 
-- **Picking the tag:** you choose the release. aigw-builder does not look up the newest tag, because `registry.wso2.com` needs your credentials to list tags and the tag schemes change between releases (`1.2.1` to `2026.09.24` on the public images; `1.2.0.15` on LTS, `2026.10.0` on STS).
+- **Picking the tag:** you choose the release. `outdated` shows the newer tags and suggests one, but `upgrade` never picks it for you, because the tag schemes change between releases (`1.2.0` to `2026.09.24` on the public images; `1.2.0.15` on LTS, `2026.10.0` on STS).
 - **Carried-over policies:** without `--from`, they are read from the new base controller image, so you get the new release's stock policies, upgraded to the `--to` level. With `--from last` (or `--from <image>`), they come from your previous build as usual, and the build runs on the new base images.
 - **Output tag:** it becomes `<tag>` unless `output.tag` or `--tag` is set. `--from last` still refers to the build at the old tag.
 - **Config file:** it is not changed. To stay on the new release for later builds, update `gateway.version` and `images` yourself.
